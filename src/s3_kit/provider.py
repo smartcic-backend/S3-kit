@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +23,7 @@ from s3_kit.config import S3Config
 from s3_kit.exceptions import (
     AccessDeniedError,
     BucketNotFoundError,
+    MultipartUploadNotFoundError,
     ObjectNotFoundError,
     S3KitError,
     StorageConnectionError,
@@ -56,6 +57,9 @@ class ObjectInfo:
     size: int
     last_modified: datetime
     content_type: str | None = None
+    server_side_encryption: str | None = None
+    kms_key_id: str | None = None
+    version_id: str | None = None
 
     @property
     def name(self) -> str:
@@ -81,6 +85,32 @@ class PresignedPost:
     fields: dict[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class UploadedPart:
+    """一段已存資料的編號、ETag 與位元組數。"""
+
+    number: int
+    etag: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class BucketEncryption:
+    """Bucket 預設加密方式與選用的 KMS 金鑰識別。"""
+
+    algorithm: str
+    kms_key_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectVersion:
+    """物件版本或刪除標記。未啟用版本控制的目前物件可使用 null 識別。"""
+
+    key: str
+    version_id: str
+    is_delete_marker: bool
+
+
 def _error_code(error: ClientError) -> str:
     return error.response.get("Error", {}).get("Code", "")
 
@@ -103,6 +133,8 @@ def _translate_error(error: Exception, bucket: str, key: str | None) -> S3KitErr
             return ObjectNotFoundError(key)
         if code == "NoSuchBucket":
             return BucketNotFoundError(bucket)
+        if code == "NoSuchUpload":
+            return MultipartUploadNotFoundError(str(error))
         if code in _ACCESS_DENIED_CODES:
             return AccessDeniedError(str(error))
     # 省略金鑰且 boto3 預設的憑證來源也找不到憑證
@@ -261,7 +293,130 @@ class S3Provider:
             size=response["ContentLength"],
             last_modified=response["LastModified"],
             content_type=response.get("ContentType"),
+            server_side_encryption=response.get("ServerSideEncryption"),
+            kms_key_id=response.get("SSEKMSKeyId"),
+            version_id=response.get("VersionId"),
         )
+
+    def set_bucket_encryption(self, encryption: BucketEncryption) -> None:
+        """設定新物件的 bucket 預設加密方式。"""
+        algorithm = {"SSEAlgorithm": encryption.algorithm}
+        if encryption.kms_key_id is not None:
+            algorithm["KMSMasterKeyID"] = encryption.kms_key_id
+        with self._translate_errors():
+            self._client.put_bucket_encryption(
+                Bucket=self._bucket,
+                ServerSideEncryptionConfiguration={
+                    "Rules": [{"ApplyServerSideEncryptionByDefault": algorithm}]
+                },
+            )
+
+    def get_bucket_encryption(self) -> BucketEncryption | None:
+        """取得預設加密方式。沒有設定時回傳 None。"""
+        with self._translate_errors():
+            try:
+                result = self._client.get_bucket_encryption(Bucket=self._bucket)
+            except ClientError as error:
+                if (
+                    _error_code(error)
+                    == "ServerSideEncryptionConfigurationNotFoundError"
+                ):
+                    return None
+                raise
+        algorithm = result["ServerSideEncryptionConfiguration"]["Rules"][0][
+            "ApplyServerSideEncryptionByDefault"
+        ]
+        return BucketEncryption(
+            algorithm["SSEAlgorithm"], algorithm.get("KMSMasterKeyID")
+        )
+
+    def get_bucket_versioning(self) -> str | None:
+        """回傳 Enabled、Suspended，或從未啟用過版本控制的 None。"""
+        with self._translate_errors():
+            result = self._client.get_bucket_versioning(Bucket=self._bucket)
+        return result.get("Status")
+
+    def has_bucket_lifecycle_rules(self) -> bool:
+        """只要存在規則就回傳 True，包含停用的規則。"""
+        with self._translate_errors():
+            try:
+                result = self._client.get_bucket_lifecycle_configuration(
+                    Bucket=self._bucket
+                )
+            except ClientError as error:
+                if _error_code(error) == "NoSuchLifecycleConfiguration":
+                    return False
+                raise
+        return bool(result.get("Rules"))
+
+    def list_object_versions(self, prefix: str = "") -> Iterator[ObjectVersion]:
+        """列出符合前綴的所有版本及刪除標記。"""
+        paginator = self._client.get_paginator("list_object_versions")
+        with self._translate_errors():
+            for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+                for version in page.get("Versions", []):
+                    yield ObjectVersion(version["Key"], version["VersionId"], False)
+                for marker in page.get("DeleteMarkers", []):
+                    yield ObjectVersion(marker["Key"], marker["VersionId"], True)
+
+    def begin_multipart_upload(self, key: str, content_type: str | None = None) -> str:
+        """開始可續傳的分段上傳並回傳 upload ID。"""
+        extra = {"ContentType": content_type} if content_type else {}
+        with self._translate_errors(key):
+            result = self._client.create_multipart_upload(
+                Bucket=self._bucket, Key=key, **extra
+            )
+        return result["UploadId"]
+
+    def presigned_upload_part_url(
+        self, key: str, upload_id: str, part_number: int, expires_in: int = 3600
+    ) -> str:
+        """簽署指定上傳的單一分段 PUT，part_number 從 1 開始。"""
+        if not 1 <= part_number <= 10_000:
+            raise ValueError("part_number 必須在 1 到 10000 之間")
+        return self._presigned_url(
+            "upload_part",
+            {
+                "Bucket": self._bucket,
+                "Key": key,
+                "UploadId": upload_id,
+                "PartNumber": part_number,
+            },
+            expires_in,
+        )
+
+    def list_uploaded_parts(self, key: str, upload_id: str) -> Iterator[UploadedPart]:
+        """逐頁列出可供續傳確認的分段。"""
+        paginator = self._client.get_paginator("list_parts")
+        with self._translate_errors(key):
+            for page in paginator.paginate(
+                Bucket=self._bucket, Key=key, UploadId=upload_id
+            ):
+                for part in page.get("Parts", []):
+                    yield UploadedPart(part["PartNumber"], part["ETag"], part["Size"])
+
+    def complete_multipart_upload(
+        self, key: str, upload_id: str, parts: Iterable[UploadedPart]
+    ) -> None:
+        """以呼叫者確認的分段集合完成上傳。"""
+        completed = [
+            {"PartNumber": part.number, "ETag": part.etag}
+            for part in sorted(parts, key=lambda part: part.number)
+        ]
+        with self._translate_errors(key):
+            self._client.complete_multipart_upload(
+                Bucket=self._bucket,
+                Key=key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": completed},
+            )
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> None:
+        """取消上傳。若仍有分段傳輸中，呼叫者可在傳輸結束後再確認清理狀態。"""
+        with self._translate_errors(key):
+            self._client.abort_multipart_upload(
+                Bucket=self._bucket, Key=key, UploadId=upload_id
+            )
 
     def delete_object(self, key: str) -> None:
         """刪除不存在的 key 不會報錯，bucket 不存在時拋出 BucketNotFoundError。"""

@@ -13,6 +13,10 @@ class BucketNotFoundError(S3KitError):
     """設定的 bucket 不存在。"""
 
 
+class MultipartUploadNotFoundError(S3KitError):
+    """指定的分段上傳不存在或已結束。"""
+
+
 class AccessDeniedError(S3KitError):
     """缺少憑證、憑證無效或過期，或沒有權限。"""
 

@@ -12,6 +12,7 @@ import pytest
 from s3_kit import (
     AccessDeniedError,
     BucketNotFoundError,
+    MultipartUploadNotFoundError,
     ObjectNotFoundError,
     PresignedPost,
     S3Provider,
@@ -163,6 +164,38 @@ def test_presigned_get_url_uses_public_endpoint(provider, public_endpoint_provid
     assert url.startswith("http://localhost:19000/")
     with urllib.request.urlopen(url) as response:
         assert response.read() == b"hello"
+
+
+def test_multipart_resume_and_abort(public_endpoint_provider):
+    provider = public_endpoint_provider
+    key = "multipart/空 格.txt"
+    chunks = [b"a" * (5 * MB), b"tail"]
+    upload = provider.begin_multipart_upload(key)
+    for number, chunk in enumerate(chunks, start=1):
+        url = provider.presigned_upload_part_url(key, upload, number, expires_in=30)
+        assert url.startswith("http://localhost:19000/")
+        with urllib.request.urlopen(
+            urllib.request.Request(url, data=chunk, method="PUT"), timeout=10
+        ) as response:
+            assert response.status == 200
+            part_etag = response.headers["ETag"]
+        parts = list(provider.list_uploaded_parts(key, upload))
+        assert [(part.number, part.size) for part in parts] == [
+            (index, len(data)) for index, data in enumerate(chunks[:number], start=1)
+        ]
+        assert parts[-1].etag == part_etag
+
+    provider.complete_multipart_upload(key, upload, parts)
+    assert provider.get_object(key) == b"".join(chunks)
+    assert provider.get_bucket_versioning() is None
+    assert not provider.has_bucket_lifecycle_rules()
+    provider.delete_object(key)
+    assert list(provider.list_object_versions(prefix=key)) == []
+
+    aborted_upload = provider.begin_multipart_upload(key)
+    provider.abort_multipart_upload(key, aborted_upload)
+    with pytest.raises(MultipartUploadNotFoundError):
+        list(provider.list_uploaded_parts(key, aborted_upload))
 
 
 def test_presigned_get_url_sets_download_name(provider):
