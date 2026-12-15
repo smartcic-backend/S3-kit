@@ -357,6 +357,25 @@ except S3KitError:
 - 刪除不存在的 key 不會報錯。
 - 參數錯誤（例如 `expires_in` 超出範圍、設定不完整）會拋出 `ValueError`，不屬於 `S3KitError`。
 
+## 分段上傳與 bucket 狀態
+
+以 `begin_multipart_upload(key)` 取得上傳識別，再以
+`presigned_upload_part_url(key, upload_id, part_number, expires_in=60, content_length=part_size)`
+對指定分段簽出 60 秒 PUT URL。省略 `expires_in` 時有效期為 3,600 秒。
+指定 `content_length` 會將確切的位元組數簽入 `Content-Length`，請以相同大小的內容送出，
+例如在瀏覽器用已知大小的 Blob。省略 `content_length` 時，簽名不限制分段大小。
+重新連線時使用 `list_uploaded_parts(key, upload_id)`
+查詢已儲存的分段、ETag 與大小。確認分段集合後傳給 `complete_multipart_upload`
+完成組裝，或使用 `abort_multipart_upload` 取消。上傳識別不存在時拋出
+`MultipartUploadNotFoundError`。組裝時若未提供任何分段，會拋出 `ValueError`。
+
+`set_bucket_encryption(BucketEncryption("aws:kms", "key-id"))` 設定 bucket 預設加密，
+`get_bucket_encryption()` 回讀設定。使用 `get_bucket_versioning()` 和
+`has_bucket_lifecycle_rules()` 查詢版本控制狀態及 lifecycle 規則。
+`get_info()` 提供服務回報的 SSE、KMS 金鑰與版本識別，
+`list_object_versions(prefix)` 列出前綴下的版本及刪除標記。
+本 repo 測試涵蓋 AES256 設定；AWS KMS 模式（`aws:kms`）由 Gateway 的 RustFS 1.0.4 Compose 測試驗證。 [Gateway 驗收](https://github.com/smartcic-backend/secure-file-gateway/blob/feat/verify-s3-storage/openspec/changes/verify-s3-storage/acceptance.md)
+
 ## S3 的資料夾概念
 
 S3 沒有真正的資料夾。bucket 是一張平面的對照表，`images/2026/b.png` 是一整串 key，資料夾是 `list_dir` 依照 `/` 分隔 key 後推算出來的效果。

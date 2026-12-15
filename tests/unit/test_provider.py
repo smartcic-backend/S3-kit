@@ -18,7 +18,9 @@ from moto import mock_aws
 
 from s3_kit import (
     AccessDeniedError,
+    BucketEncryption,
     BucketNotFoundError,
+    MultipartUploadNotFoundError,
     ObjectInfo,
     ObjectNotFoundError,
     PresignedPost,
@@ -126,6 +128,108 @@ def test_put_and_get_object(provider):
     provider.put_object("a/b.txt", b"hello")
 
     assert provider.get_object("a/b.txt") == b"hello"
+
+
+def test_multipart_signing_binds_target_and_part_number(provider):
+    key = "path/空 格.txt"
+    upload = provider.begin_multipart_upload(key)
+    url = urlsplit(provider.presigned_upload_part_url(key, upload, 2, expires_in=5))
+    query = parse_qs(url.query)
+    assert url.path.endswith("/path/%E7%A9%BA%20%E6%A0%BC.txt")
+    assert query["uploadId"] == [upload]
+    assert query["partNumber"] == ["2"]
+    assert query["X-Amz-Expires"] == ["5"]
+    assert query["X-Amz-SignedHeaders"] == ["host"]
+    sized_url = provider.presigned_upload_part_url(key, upload, 2, content_length=0)
+    assert parse_qs(urlsplit(sized_url).query)["X-Amz-SignedHeaders"] == [
+        "content-length;host"
+    ]
+    assert list(provider.list_uploaded_parts(key, upload)) == []
+    provider.abort_multipart_upload(key, upload)
+    with pytest.raises(MultipartUploadNotFoundError):
+        list(provider.list_uploaded_parts(key, upload))
+
+
+@pytest.mark.parametrize("part_number", [0, 10_001])
+def test_multipart_signing_rejects_invalid_part(provider, part_number):
+    with pytest.raises(ValueError, match="part_number"):
+        provider.presigned_upload_part_url("file", "id", part_number)
+
+
+@pytest.mark.parametrize("content_length", [-1, 5 * 1024**3 + 1, True, 1.5])
+def test_multipart_signing_rejects_invalid_content_length(provider, content_length):
+    with pytest.raises(ValueError, match="content_length"):
+        provider.presigned_upload_part_url(
+            "file", "id", 1, content_length=content_length
+        )
+
+
+@pytest.mark.parametrize("parts", [[], iter(())])
+def test_complete_multipart_upload_rejects_empty_parts(provider, parts):
+    with pytest.raises(ValueError, match="parts 不可為空"):
+        provider.complete_multipart_upload("file", "id", parts)
+
+
+@pytest.mark.parametrize("configuration", [{}, {"Rules": []}])
+def test_get_bucket_encryption_without_rules(provider, monkeypatch, configuration):
+    monkeypatch.setattr(
+        provider._client,
+        "get_bucket_encryption",
+        lambda **_: {"ServerSideEncryptionConfiguration": configuration},
+    )
+    assert provider.get_bucket_encryption() is None
+
+
+def test_get_bucket_encryption_rejects_rules_without_an_algorithm(
+    provider, monkeypatch
+):
+    monkeypatch.setattr(
+        provider._client,
+        "get_bucket_encryption",
+        lambda **_: {"ServerSideEncryptionConfiguration": {"Rules": [{}]}},
+    )
+    with pytest.raises(S3KitError, match="SSEAlgorithm"):
+        provider.get_bucket_encryption()
+
+
+def test_bucket_encryption_and_object_info(provider):
+    assert provider.get_bucket_encryption() is None
+    encryption = BucketEncryption("AES256")
+    provider.set_bucket_encryption(encryption)
+    assert provider.get_bucket_encryption() == encryption
+    provider.put_object("file", b"hello")
+    assert provider.get_info("file").server_side_encryption == "AES256"
+
+
+def test_lifecycle_and_versions_include_disabled_rules_and_delete_markers(provider):
+    assert provider.get_bucket_versioning() is None
+    assert not provider.has_bucket_lifecycle_rules()
+    provider._client.put_bucket_lifecycle_configuration(
+        Bucket=BUCKET,
+        LifecycleConfiguration={
+            "Rules": [
+                {
+                    "Filter": {"Prefix": ""},
+                    "Status": "Disabled",
+                    "Expiration": {"Days": 2},
+                }
+            ]
+        },
+    )
+    assert provider.has_bucket_lifecycle_rules()
+
+    provider._client.put_bucket_versioning(
+        Bucket=BUCKET, VersioningConfiguration={"Status": "Enabled"}
+    )
+    assert provider.get_bucket_versioning() == "Enabled"
+    provider.put_object("file", b"hello")
+    info = provider.get_info("file")
+    provider.delete_object("file")
+    versions = list(provider.list_object_versions(prefix="file"))
+    [retained] = [item for item in versions if not item.is_delete_marker]
+    [marker] = [item for item in versions if item.is_delete_marker]
+    assert retained.version_id == info.version_id
+    assert marker.key == retained.key == "file"
 
 
 def test_put_object_overwrites_existing_key(provider):
