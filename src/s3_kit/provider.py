@@ -35,6 +35,7 @@ _STREAM_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_PRESIGN_EXPIRES_IN = 7 * 24 * 60 * 60
 # 預簽 POST 單次上傳的上限為 5 GB
 _MAX_POST_SIZE = 5 * 1024 * 1024 * 1024
+_MAX_PART_SIZE = 5 * 1024 * 1024 * 1024
 # 標準 S3 錯誤代碼；HEAD 請求沒有 body，只能拿到 HTTP 狀態碼
 _ACCESS_DENIED_CODES = {
     "AccessDenied",
@@ -323,12 +324,15 @@ class S3Provider:
                 ):
                     return None
                 raise
-        algorithm = result["ServerSideEncryptionConfiguration"]["Rules"][0][
-            "ApplyServerSideEncryptionByDefault"
-        ]
-        return BucketEncryption(
-            algorithm["SSEAlgorithm"], algorithm.get("KMSMasterKeyID")
-        )
+        rules = result.get("ServerSideEncryptionConfiguration", {}).get("Rules")
+        if not rules:
+            return None
+
+        default = rules[0].get("ApplyServerSideEncryptionByDefault", {})
+        algorithm = default.get("SSEAlgorithm")
+        if not algorithm:
+            raise S3KitError("Bucket 預設加密規則未回傳 SSEAlgorithm")
+        return BucketEncryption(algorithm, default.get("KMSMasterKeyID"))
 
     def get_bucket_versioning(self) -> str | None:
         """回傳 Enabled、Suspended，或從未啟用過版本控制的 None。"""
@@ -369,21 +373,33 @@ class S3Provider:
         return result["UploadId"]
 
     def presigned_upload_part_url(
-        self, key: str, upload_id: str, part_number: int, expires_in: int = 3600
+        self,
+        key: str,
+        upload_id: str,
+        part_number: int,
+        expires_in: int = 3600,
+        *,
+        content_length: int | None = None,
     ) -> str:
-        """簽署指定上傳的單一分段 PUT，part_number 從 1 開始。"""
+        """簽署單一分段 PUT，可綁定請求的 Content-Length（位元組）。"""
         if not 1 <= part_number <= 10_000:
             raise ValueError("part_number 必須在 1 到 10000 之間")
-        return self._presigned_url(
-            "upload_part",
-            {
-                "Bucket": self._bucket,
-                "Key": key,
-                "UploadId": upload_id,
-                "PartNumber": part_number,
-            },
-            expires_in,
-        )
+        params = {
+            "Bucket": self._bucket,
+            "Key": key,
+            "UploadId": upload_id,
+            "PartNumber": part_number,
+        }
+        if content_length is not None:
+            if (
+                type(content_length) is not int
+                or not 0 <= content_length <= _MAX_PART_SIZE
+            ):
+                raise ValueError(
+                    f"content_length 必須是 0 到 {_MAX_PART_SIZE} 之間的整數"
+                )
+            params["ContentLength"] = content_length
+        return self._presigned_url("upload_part", params, expires_in)
 
     def list_uploaded_parts(self, key: str, upload_id: str) -> Iterator[UploadedPart]:
         """逐頁列出可供續傳確認的分段。"""
@@ -403,6 +419,8 @@ class S3Provider:
             {"PartNumber": part.number, "ETag": part.etag}
             for part in sorted(parts, key=lambda part: part.number)
         ]
+        if not completed:
+            raise ValueError("parts 不可為空")
         with self._translate_errors(key):
             self._client.complete_multipart_upload(
                 Bucket=self._bucket,

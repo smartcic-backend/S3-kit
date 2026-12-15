@@ -172,8 +172,16 @@ def test_multipart_resume_and_abort(public_endpoint_provider):
     chunks = [b"a" * (5 * MB), b"tail"]
     upload = provider.begin_multipart_upload(key)
     for number, chunk in enumerate(chunks, start=1):
-        url = provider.presigned_upload_part_url(key, upload, number, expires_in=30)
+        url = provider.presigned_upload_part_url(
+            key, upload, number, expires_in=30, content_length=len(chunk)
+        )
         assert url.startswith("http://localhost:19000/")
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(
+                urllib.request.Request(url, data=chunk + b"x", method="PUT"), timeout=10
+            )
+        with error.value as response:
+            assert response.code == 403
         with urllib.request.urlopen(
             urllib.request.Request(url, data=chunk, method="PUT"), timeout=10
         ) as response:

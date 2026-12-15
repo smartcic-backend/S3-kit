@@ -139,6 +139,11 @@ def test_multipart_signing_binds_target_and_part_number(provider):
     assert query["uploadId"] == [upload]
     assert query["partNumber"] == ["2"]
     assert query["X-Amz-Expires"] == ["5"]
+    assert query["X-Amz-SignedHeaders"] == ["host"]
+    sized_url = provider.presigned_upload_part_url(key, upload, 2, content_length=0)
+    assert parse_qs(urlsplit(sized_url).query)["X-Amz-SignedHeaders"] == [
+        "content-length;host"
+    ]
     assert list(provider.list_uploaded_parts(key, upload)) == []
     provider.abort_multipart_upload(key, upload)
     with pytest.raises(MultipartUploadNotFoundError):
@@ -149,6 +154,42 @@ def test_multipart_signing_binds_target_and_part_number(provider):
 def test_multipart_signing_rejects_invalid_part(provider, part_number):
     with pytest.raises(ValueError, match="part_number"):
         provider.presigned_upload_part_url("file", "id", part_number)
+
+
+@pytest.mark.parametrize("content_length", [-1, 5 * 1024**3 + 1, True, 1.5])
+def test_multipart_signing_rejects_invalid_content_length(provider, content_length):
+    with pytest.raises(ValueError, match="content_length"):
+        provider.presigned_upload_part_url(
+            "file", "id", 1, content_length=content_length
+        )
+
+
+@pytest.mark.parametrize("parts", [[], iter(())])
+def test_complete_multipart_upload_rejects_empty_parts(provider, parts):
+    with pytest.raises(ValueError, match="parts 不可為空"):
+        provider.complete_multipart_upload("file", "id", parts)
+
+
+@pytest.mark.parametrize("configuration", [{}, {"Rules": []}])
+def test_get_bucket_encryption_without_rules(provider, monkeypatch, configuration):
+    monkeypatch.setattr(
+        provider._client,
+        "get_bucket_encryption",
+        lambda **_: {"ServerSideEncryptionConfiguration": configuration},
+    )
+    assert provider.get_bucket_encryption() is None
+
+
+def test_get_bucket_encryption_rejects_rules_without_an_algorithm(
+    provider, monkeypatch
+):
+    monkeypatch.setattr(
+        provider._client,
+        "get_bucket_encryption",
+        lambda **_: {"ServerSideEncryptionConfiguration": {"Rules": [{}]}},
+    )
+    with pytest.raises(S3KitError, match="SSEAlgorithm"):
+        provider.get_bucket_encryption()
 
 
 def test_bucket_encryption_and_object_info(provider):
