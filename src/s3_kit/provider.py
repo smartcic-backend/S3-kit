@@ -401,6 +401,47 @@ class S3Provider:
             params["ContentLength"] = content_length
         return self._presigned_url("upload_part", params, expires_in)
 
+    def upload_part(
+        self,
+        key: str,
+        upload_id: str,
+        part_number: int,
+        body: bytes | BinaryIO,
+        *,
+        content_length: int | None = None,
+    ) -> UploadedPart:
+        """由服務端上傳單一分段，回傳儲存端確認的編號、ETag 與位元組數。
+
+        bytes 可省略 content_length；檔案物件必須可 seek（例如暫存檔），
+        並以 content_length 指定確切位元組數，避免整段載入記憶體。
+        同一編號重複上傳時，儲存端以最後一次成功的內容為準。
+        """
+        if type(part_number) is not int or not 1 <= part_number <= 10_000:
+            raise ValueError("part_number 必須在 1 到 10000 之間")
+        if isinstance(body, (bytes, bytearray)):
+            if content_length is not None and content_length != len(body):
+                raise ValueError("content_length 必須等於 body 的長度")
+            content_length = len(body)
+        elif not callable(getattr(body, "read", None)) or not callable(
+            getattr(body, "seek", None)
+        ):
+            raise ValueError("body 必須是 bytes 或可 seek 的檔案物件")
+        if (
+            type(content_length) is not int
+            or not 0 <= content_length <= _MAX_PART_SIZE
+        ):
+            raise ValueError(f"content_length 必須是 0 到 {_MAX_PART_SIZE} 之間的整數")
+        with self._translate_errors(key):
+            response = self._client.upload_part(
+                Bucket=self._bucket,
+                Key=key,
+                UploadId=upload_id,
+                PartNumber=part_number,
+                Body=body,
+                ContentLength=content_length,
+            )
+        return UploadedPart(part_number, response["ETag"], content_length)
+
     def list_uploaded_parts(self, key: str, upload_id: str) -> Iterator[UploadedPart]:
         """逐頁列出可供續傳確認的分段。"""
         paginator = self._client.get_paginator("list_parts")

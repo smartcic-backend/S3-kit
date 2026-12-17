@@ -366,7 +366,9 @@ except S3KitError:
 例如在瀏覽器用已知大小的 Blob。省略 `content_length` 時，簽名不限制分段大小。
 重新連線時使用 `list_uploaded_parts(key, upload_id)`
 查詢已儲存的分段、ETag 與大小。確認分段集合後傳給 `complete_multipart_upload`
-完成組裝，或使用 `abort_multipart_upload` 取消。上傳識別不存在時拋出
+完成組裝，或使用 `abort_multipart_upload` 取消。服務端代傳時使用
+`upload_part(key, upload_id, part_number, body, content_length=size)`，`body` 為 bytes 或可 seek 的
+檔案物件（例如暫存檔），回傳儲存端確認的 `UploadedPart`；同一編號重送以最後成功者為準。上傳識別不存在時拋出
 `MultipartUploadNotFoundError`。組裝時若未提供任何分段，會拋出 `ValueError`。
 
 `set_bucket_encryption(BucketEncryption("aws:kms", "key-id"))` 設定 bucket 預設加密，

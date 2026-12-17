@@ -164,6 +164,56 @@ def test_multipart_signing_rejects_invalid_content_length(provider, content_leng
         )
 
 
+def test_upload_part_stores_bytes_and_file_parts(provider):
+    key = "path/part.bin"
+    upload = provider.begin_multipart_upload(key)
+    first = provider.upload_part(key, upload, 1, b"a" * (5 * MB))
+    with io.BytesIO(b"tail") as stream:
+        second = provider.upload_part(key, upload, 2, stream, content_length=4)
+    assert (first.number, first.size) == (1, 5 * MB)
+    assert (second.number, second.size) == (2, 4)
+    assert list(provider.list_uploaded_parts(key, upload)) == [first, second]
+
+    # 同一編號重送時以最後成功的內容為準。
+    again = provider.upload_part(key, upload, 2, b"last")
+    assert again.size == 4
+    provider.complete_multipart_upload(key, upload, [first, again])
+    assert provider.get_object(key) == b"a" * (5 * MB) + b"last"
+
+
+def test_upload_part_translates_missing_upload(provider, monkeypatch):
+    # moto 對已中止的上傳會拋出 KeyError，改以儲存服務的 NoSuchUpload 回應驗證。
+    def missing(**_):
+        raise ClientError({"Error": {"Code": "NoSuchUpload"}}, "UploadPart")
+
+    monkeypatch.setattr(provider._client, "upload_part", missing)
+    with pytest.raises(MultipartUploadNotFoundError):
+        provider.upload_part("file", "id", 1, b"data")
+
+
+@pytest.mark.parametrize(
+    ("part_number", "body", "content_length"),
+    [
+        (0, b"x", None),
+        (10_001, b"x", None),
+        (True, b"x", None),
+        (1, b"x", 2),
+        (1, io.BytesIO(b"x"), None),
+        (1, io.BytesIO(b"x"), -1),
+        (1, io.BytesIO(b"x"), 5 * 1024**3 + 1),
+        (1, NonSeekableStream(b"x"), 1),
+        (1, "text", None),
+    ],
+)
+def test_upload_part_rejects_invalid_arguments(
+    provider, part_number, body, content_length
+):
+    with pytest.raises(ValueError):
+        provider.upload_part(
+            "file", "id", part_number, body, content_length=content_length
+        )
+
+
 @pytest.mark.parametrize("parts", [[], iter(())])
 def test_complete_multipart_upload_rejects_empty_parts(provider, parts):
     with pytest.raises(ValueError, match="parts 不可為空"):
