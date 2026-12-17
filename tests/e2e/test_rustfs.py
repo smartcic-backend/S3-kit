@@ -1,5 +1,6 @@
 import hashlib
 import io
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -204,6 +205,30 @@ def test_multipart_resume_and_abort(public_endpoint_provider):
     provider.abort_multipart_upload(key, aborted_upload)
     with pytest.raises(MultipartUploadNotFoundError):
         list(provider.list_uploaded_parts(key, aborted_upload))
+
+
+def test_upload_part_from_service_side(provider):
+    key = "multipart/服務端.bin"
+    upload = provider.begin_multipart_upload(key)
+    chunks = [b"a" * (5 * MB), b"tail"]
+    parts = []
+    for number, chunk in enumerate(chunks, start=1):
+        with tempfile.TemporaryFile() as stream:
+            stream.write(chunk)
+            stream.seek(0)
+            parts.append(
+                provider.upload_part(
+                    key, upload, number, stream, content_length=len(chunk)
+                )
+            )
+    assert list(provider.list_uploaded_parts(key, upload)) == parts
+    provider.complete_multipart_upload(key, upload, parts)
+    assert provider.get_object(key) == b"".join(chunks)
+
+    aborted = provider.begin_multipart_upload(key)
+    provider.abort_multipart_upload(key, aborted)
+    with pytest.raises(MultipartUploadNotFoundError):
+        provider.upload_part(key, aborted, 1, b"data")
 
 
 def test_presigned_get_url_sets_download_name(provider):
